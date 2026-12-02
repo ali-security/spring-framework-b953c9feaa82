@@ -17,6 +17,7 @@
 package org.springframework.http.codec.xml;
 
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -32,7 +33,9 @@ import reactor.test.StepVerifier;
 
 import org.springframework.core.ResolvableType;
 import org.springframework.core.codec.DecodingException;
+import org.springframework.core.codec.Hints;
 import org.springframework.core.io.buffer.DataBuffer;
+import org.springframework.core.io.buffer.DataBufferLimitException;
 import org.springframework.core.testfixture.io.buffer.AbstractLeakCheckingTests;
 import org.springframework.http.MediaType;
 import org.springframework.http.codec.xml.jaxb.XmlRootElement;
@@ -96,7 +99,7 @@ public class Jaxb2XmlDecoderTests extends AbstractLeakCheckingTests {
 	@Test
 	public void splitOneBranches() {
 		Flux<XMLEvent> xmlEvents = this.xmlEventDecoder.decode(toDataBufferMono(POJO_ROOT), null, null, HINTS);
-		Flux<List<XMLEvent>> result = this.decoder.split(xmlEvents, new QName("pojo"));
+		Flux<List<XMLEvent>> result = this.decoder.split(xmlEvents, new QName("pojo"), null);
 
 		StepVerifier.create(result)
 				.consumeNextWith(events -> {
@@ -117,8 +120,7 @@ public class Jaxb2XmlDecoderTests extends AbstractLeakCheckingTests {
 	@Test
 	public void splitMultipleBranches() {
 		Flux<XMLEvent> xmlEvents = this.xmlEventDecoder.decode(toDataBufferMono(POJO_CHILD), null, null, HINTS);
-		Flux<List<XMLEvent>> result = this.decoder.split(xmlEvents, new QName("pojo"));
-
+		Flux<List<XMLEvent>> result = this.decoder.split(xmlEvents, new QName("pojo"), null);
 
 		StepVerifier.create(result)
 				.consumeNextWith(events -> {
@@ -144,6 +146,34 @@ public class Jaxb2XmlDecoderTests extends AbstractLeakCheckingTests {
 					assertEndElement(events.get(7), "pojo");
 				})
 				.expectComplete()
+				.verify();
+	}
+
+	@Test
+	public void splitMultipleBranchesLimitExceeded() {
+
+		Flux<String> source = Flux.just(
+				"<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+				"<root><pojo><foo>foo</foo></pojo>",
+				"<pojo><foo>foofoo</foo>",
+				"<bar>barbar</bar></pojo>",
+				"<root/>");
+
+		XmlEventDecoder.ReceivedByteTracker byteTracker = new XmlEventDecoder.ReceivedByteTracker(30);
+		Map<String, Object> hints = Hints.from(XmlEventDecoder.BYTE_TRACKER_HINT, byteTracker);
+		Flux<XMLEvent> xmlEvents = this.xmlEventDecoder.decode(source.map(this::toToDataBuffer), null, null, hints);
+		Flux<List<XMLEvent>> result = this.decoder.split(xmlEvents, new QName("pojo"), byteTracker);
+
+		StepVerifier.create(result)
+				.consumeNextWith(events -> {
+					assertThat(events).hasSize(5);
+					assertStartElement(events.get(0), "pojo");
+					assertStartElement(events.get(1), "foo");
+					assertCharacters(events.get(2), "foo");
+					assertEndElement(events.get(3), "foo");
+					assertEndElement(events.get(4), "pojo");
+				})
+				.expectError(DataBufferLimitException.class)
 				.verify();
 	}
 
@@ -209,6 +239,98 @@ public class Jaxb2XmlDecoderTests extends AbstractLeakCheckingTests {
 	}
 
 	@Test
+	public void decodeRootElementLimitExceeded() {
+		this.decoder.setMaxInMemorySize(100);
+
+		// The decoded element is the document root: all of its (small) children are
+		// buffered until the root element ends, so the limit must apply to all of them.
+		List<String> chunks = new ArrayList<>();
+		chunks.add("<?xml version=\"1.0\" encoding=\"UTF-8\"?>");
+		chunks.add("<pojo>");
+		for (int i = 0; i < 50; i++) {
+			chunks.add("<foo>foofoo</foo>");
+		}
+		chunks.add("<bar>barbar</bar>");
+		chunks.add("</pojo>");
+
+		Flux<DataBuffer> source = Flux.fromIterable(chunks).map(this::toToDataBuffer);
+		Flux<Object> output = this.decoder.decode(source, ResolvableType.forClass(Pojo.class), null, HINTS);
+
+		StepVerifier.create(output)
+				.expectError(DataBufferLimitException.class)
+				.verify();
+	}
+
+	@Test
+	public void decodeNestedElementLimitExceeded() {
+		this.decoder.setMaxInMemorySize(100);
+
+		List<String> chunks = new ArrayList<>();
+		chunks.add("<?xml version=\"1.0\" encoding=\"UTF-8\"?>");
+		chunks.add("<root>");
+		chunks.add("<pojo><foo>foo</foo><bar>bar</bar></pojo>");
+		chunks.add("<pojo>");
+		for (int i = 0; i < 50; i++) {
+			chunks.add("<foo>foofoo</foo>");
+		}
+		chunks.add("<bar>barbar</bar>");
+		chunks.add("</pojo>");
+		chunks.add("</root>");
+
+		Flux<DataBuffer> source = Flux.fromIterable(chunks).map(this::toToDataBuffer);
+		Flux<Object> output = this.decoder.decode(source, ResolvableType.forClass(Pojo.class), null, HINTS);
+
+		StepVerifier.create(output)
+				.expectNext(new Pojo("foo", "bar"))
+				.expectError(DataBufferLimitException.class)
+				.verify();
+	}
+
+	@Test
+	public void decodeMultipleXmlRootElementWithinLimit() {
+		this.decoder.setMaxInMemorySize(100);
+
+		// Each decoded element is within the limit, while the entire input is not.
+		List<String> chunks = new ArrayList<>();
+		chunks.add("<?xml version=\"1.0\" encoding=\"UTF-8\"?>");
+		chunks.add("<root>");
+		for (int i = 0; i < 20; i++) {
+			chunks.add("<pojo><foo>foo</foo><bar>bar</bar></pojo>");
+		}
+		chunks.add("</root>");
+
+		Flux<DataBuffer> source = Flux.fromIterable(chunks).map(this::toToDataBuffer);
+		Flux<Object> output = this.decoder.decode(source, ResolvableType.forClass(Pojo.class), null, HINTS);
+
+		StepVerifier.create(output)
+				.expectNextCount(20)
+				.expectComplete()
+				.verify();
+	}
+
+	@Test
+	public void decodeLargeAttributeLimitExceeded() {
+		this.decoder.setMaxInMemorySize(100);
+
+		// No XML event can be emitted until the start tag is complete, so the
+		// attribute value, which never ends, would be held by the parser indefinitely.
+		List<String> chunks = new ArrayList<>();
+		chunks.add("<?xml version=\"1.0\" encoding=\"UTF-8\"?>");
+		chunks.add("<root>");
+		chunks.add("<pojo foo=\"");
+		for (int i = 0; i < 50; i++) {
+			chunks.add("aaaaaaaaaa");
+		}
+
+		Flux<DataBuffer> source = Flux.fromIterable(chunks).map(this::toToDataBuffer);
+		Flux<Object> output = this.decoder.decode(source, ResolvableType.forClass(Pojo.class), null, HINTS);
+
+		StepVerifier.create(output)
+				.expectError(DataBufferLimitException.class)
+				.verify();
+	}
+
+	@Test
 	public void decodeError() {
 		Flux<DataBuffer> source = Flux.concat(
 				toDataBufferMono("<pojo>"),
@@ -269,11 +391,16 @@ public class Jaxb2XmlDecoderTests extends AbstractLeakCheckingTests {
 
 	private Mono<DataBuffer> toDataBufferMono(String value) {
 		return Mono.defer(() -> {
-			byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
-			DataBuffer buffer = this.bufferFactory.allocateBuffer(bytes.length);
-			buffer.write(bytes);
+			DataBuffer buffer = toToDataBuffer(value);
 			return Mono.just(buffer);
 		});
+	}
+
+	private DataBuffer toToDataBuffer(String value) {
+		byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
+		DataBuffer buffer = this.bufferFactory.allocateBuffer(bytes.length);
+		buffer.write(bytes);
+		return buffer;
 	}
 
 
