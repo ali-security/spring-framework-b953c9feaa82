@@ -738,6 +738,33 @@ class DataBinderTests {
 		assertThat(binder.getBindingResult().getSuppressedFields()).containsExactly("age");
 	}
 
+	@Test  // gh-33143
+	void bindingWithDisallowedFieldsIsNotAffectedByDefaultLocale() throws BindException {
+		Locale defaultLocale = Locale.getDefault();
+		try {
+			// In the Turkish locale 'I' lowercases to the dotless 'ı', so a
+			// "JEDI" disallowed pattern used to no longer match a "jedi" field.
+			Locale.setDefault(new Locale("tr", "TR"));
+
+			TestBean rod = new TestBean();
+			DataBinder binder = new DataBinder(rod);
+			binder.setDisallowedFields("JEDI");
+			MutablePropertyValues pvs = new MutablePropertyValues();
+			pvs.add("name", "Rod");
+			pvs.add("jedi", "true");
+
+			binder.bind(pvs);
+			binder.close();
+
+			assertThat(rod.getName()).as("changed name correctly").isEqualTo("Rod");
+			assertThat(rod.isJedi()).as("did not change jedi").isFalse();
+			assertThat(binder.getBindingResult().getSuppressedFields()).containsExactly("jedi");
+		}
+		finally {
+			Locale.setDefault(defaultLocale);
+		}
+	}
+
 	@Test
 	void bindingWithAllowedFieldsUsingAsterisks() throws BindException {
 		TestBean rod = new TestBean();
